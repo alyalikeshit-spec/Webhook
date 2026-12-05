@@ -1,0 +1,456 @@
+-- Blox Fruits Auto-Open (Menu > Items > Treasure) + Fruit & Skin Logger
+local WEBHOOK = "https://discord.com/api/webhooks/1576159144015175702/wwTM55sd4qQPdwaSdjhjUwShD4yB1abPHKLgpYUDI7SdiQII68b4ytuYo-i3B7ZLqsI6"
+
+local HttpService = game:GetService("HttpService")
+local Players = game:GetService("Players")
+local plr = Players.LocalPlayer
+local playerGui = plr:WaitForChild("PlayerGui")
+
+-- ==========================================
+-- PART 1: AUTO-OPEN MENU > ITEMS > TREASURE
+-- ==========================================
+local function matchesTarget(btn, target)
+    local lowerTarget = string.lower(target)
+    if string.lower(btn.Name) == lowerTarget then
+        return true
+    end
+    if btn:IsA("TextButton") and string.find(string.lower(btn.Text), lowerTarget, 1, true) then
+        return true
+    end
+    for _, child in ipairs(btn:GetDescendants()) do
+        if child:IsA("TextLabel") and string.find(string.lower(child.Text), lowerTarget, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function clickButton(targetName)
+    for _, obj in ipairs(playerGui:GetDescendants()) do
+        if obj:IsA("GuiButton") and obj.Visible and matchesTarget(obj, targetName) then
+            for _, conn in ipairs(getconnections(obj.MouseButton1Click)) do
+                conn:Fire()
+            end
+            for _, conn in ipairs(getconnections(obj.Activated)) do
+                conn:Fire()
+            end
+            return true
+        end
+    end
+    warn("Visible button not found:", targetName)
+    return false
+end
+
+-- Execute open sequence
+if clickButton("Menu") then
+    task.wait(0.4)
+    if clickButton("Items") then
+        task.wait(0.6)
+        clickButton("Treasure")
+        task.wait(0.8) -- Wait for Treasure items to finish rendering before scanning
+    end
+end
+
+-- ==========================================
+-- PART 2: FRUIT & SKIN LOGGER
+-- ==========================================
+local function send(payload)
+    local body = HttpService:JSONEncode(payload)
+    local req = (syn and syn.request) or http_request or request
+    if req then
+        return req({ Url = WEBHOOK, Method = "POST", Headers = { ["Content-Type"] = "application/json" }, Body = body })
+    end
+    local ok, result = pcall(function()
+        return HttpService:PostAsync(WEBHOOK, body, Enum.HttpContentType.ApplicationJson)
+    end)
+    return ok and { ok = true, body = result } or nil
+end
+
+-- Rarity lookup (unknown names are still logged, never skipped)
+local RARITY_RANK = { Mythical = 5, Legendary = 4, Rare = 3, Uncommon = 2, Common = 1, Skin = 0 }
+local KNOWN_RARITY = {
+    -- Mythical
+    ["Dragon"]="Mythical", ["Dragon (East)"]="Mythical", ["Dragon (West)"]="Mythical",
+    ["Kitsune"]="Mythical", ["Yeti"]="Mythical", ["Tiger"]="Mythical", ["Gas"]="Mythical",
+    ["Spirit"]="Mythical", ["Control"]="Mythical", ["Venom"]="Mythical", ["Shadow"]="Mythical",
+    ["Dough"]="Mythical", ["T-Rex"]="Mythical", ["Mammoth"]="Mythical", ["Gravity"]="Mythical",
+    ["Werewolf"]="Mythical", ["Empyrean"]="Mythical", ["Fiend"]="Mythical", ["Hellfire"]="Mythical",
+    -- Legendary
+    ["Blizzard"]="Legendary", ["Pain"]="Legendary", ["Rumble"]="Legendary", ["Lightning"]="Legendary",
+    ["Portal"]="Legendary", ["Phoenix"]="Legendary", ["Sound"]="Legendary", ["Spider"]="Legendary",
+    ["Creation"]="Legendary", ["Love"]="Legendary", ["Buddha"]="Legendary", ["Quake"]="Legendary",
+    -- Rare
+    ["Magma"]="Rare", ["Ghost"]="Rare", ["Rubber"]="Rare", ["Light"]="Rare",
+    -- Uncommon
+    ["Diamond"]="Uncommon", ["Eagle"]="Uncommon", ["Dark"]="Uncommon", ["Sand"]="Uncommon",
+    ["Ice"]="Uncommon", ["Flame"]="Uncommon",
+    -- Common
+    ["Spike"]="Common", ["Smoke"]="Common", ["Bomb"]="Common", ["Spring"]="Common",
+    ["Blade"]="Common", ["Spin"]="Common", ["Rocket"]="Common", ["Chop"]="Common"
+}
+
+local function get_rarity(name, is_skin)
+    if KNOWN_RARITY[name] then return KNOWN_RARITY[name] end
+    for fruit, rarity in pairs(KNOWN_RARITY) do
+        if name:lower():find(fruit:lower(), 1, true) then
+            return rarity
+        end
+    end
+    return is_skin and "Skin" or "Common"
+end
+
+local skip_guis = { Craft = true, StatsRoot = true, Chat = true, FruitShop = true, Shop = true }
+
+-- Cleans text: unicode dashes to "-", collapses spaces, trims ends
+local function normalize(s)
+    s = s:gsub("–", "-"):gsub("—", "-"):gsub("−", "-")
+    s = s:gsub("%s+", " ")
+    s = s:gsub("^%s+", ""):gsub("%s+$", "")
+    return s
+end
+
+-- Parses rows like "[Rare] Green Lightning - 1x" into name, count, rarity
+local function parse_label(text)
+    local t = normalize(text)
+    local rarity, name, count = t:match("^%[(%a+)%]%s*(.-)%s*%-%s*(%d+)%s*[xX]$")
+    if not name or name == "" then return nil end
+    name = name:gsub("%s*[Ff]ruit$", "")
+    return { name = name, count = tonumber(count) or 1, rarity = rarity }
+end
+
+local found = {}
+
+local function add_found(name, count, rarity_hint, is_skin_hint)
+    if not name or name == "" then return end
+    local is_skin = KNOWN_RARITY[name] == nil
+    if is_skin_hint ~= nil then is_skin = is_skin_hint end
+    local rarity
+    if rarity_hint and RARITY_RANK[rarity_hint] and rarity_hint ~= "Skin" then
+        rarity = rarity_hint
+    else
+        rarity = get_rarity(name, is_skin)
+    end
+    local prev = found[name]
+    if not prev or count > prev.count then
+        found[name] = { name = name, count = count, is_skin = is_skin, rarity = rarity }
+    end
+end
+
+local unparsed_seen = {}
+
+-- Pass 1: "[Rarity] Name - Nx" rows
+local function scan_label_rows(root)
+    for _, obj in ipairs(root:GetDescendants()) do
+        if (obj:IsA("TextLabel") or obj:IsA("TextButton")) and obj.Visible and obj.Text ~= "" then
+            local e = parse_label(obj.Text)
+            if e then
+                add_found(e.name, e.count, e.rarity)
+            elseif obj.Text:lower():find("lightning") and not unparsed_seen[obj.Text] then
+                unparsed_seen[obj.Text] = true
+                print("[logger] unparsed lightning label: " .. obj.Text)
+            end
+        end
+    end
+end
+
+-- Pass 2: card layout with "Blox Fruit" / "Skin" subtitles
+local function scan_cards(root)
+    for _, obj in ipairs(root:GetDescendants()) do
+        if (obj:IsA("TextLabel") or obj:IsA("TextButton")) and obj.Visible and obj.Text ~= "" then
+            local t = obj.Text:lower()
+            if t:find("blox fruit") or t == "skin" or t:find("fruit skin") then
+                local is_skin = t:find("skin") ~= nil
+                local card = obj.Parent and obj.Parent.Parent or obj.Parent
+                if card then
+                    local item_name, count = nil, 1
+                    for _, lbl in ipairs(card:GetDescendants()) do
+                        if (lbl:IsA("TextLabel") or lbl:IsA("TextButton")) and lbl.Visible and lbl.Text ~= "" then
+                            local txt = normalize(lbl.Text)
+                            local tl = txt:lower()
+                            local num = txt:match("^[xX]?(%d+)$")
+                            if num and tonumber(num) and tonumber(num) < 100 then
+                                count = tonumber(num)
+                            elseif not tl:find("blox fruit") and tl ~= "skin" and not tl:find("equipped") and #txt > 1 then
+                                local cleaned = txt:gsub("%s*[Ff]ruit$", "")
+                                if not item_name or #cleaned > #item_name then
+                                    item_name = cleaned
+                                end
+                            end
+                        end
+                    end
+                    if item_name then
+                        add_found(item_name, count, nil, is_skin or KNOWN_RARITY[item_name] == nil)
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function scan_all(root)
+    scan_label_rows(root)
+    scan_cards(root)
+end
+
+-- Picks the ScrollingFrame holding the most fruit entries
+local function find_inventory_scroll()
+    local best, best_score = nil, 0
+    for _, gui in ipairs(playerGui:GetChildren()) do
+        if not skip_guis[gui.Name] then
+            for _, sf in ipairs(gui:GetDescendants()) do
+                if sf:IsA("ScrollingFrame") and sf.Visible then
+                    local score = 0
+                    for _, d in ipairs(sf:GetDescendants()) do
+                        if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible and d.Text ~= "" then
+                            if parse_label(d.Text) or d.Text:lower():find("blox fruit") then
+                                score = score + 1
+                            end
+                        end
+                    end
+                    if score > 0 and score >= best_score then
+                        best, best_score = sf, score
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+-- Scan
+local sf = find_inventory_scroll()
+
+if sf then
+    local old_pos = sf.CanvasPosition
+    local y = 0
+    local guard = 0
+    while guard < 300 do
+        guard = guard + 1
+        local max_y = math.max(sf.AbsoluteCanvasSize.Y - sf.AbsoluteWindowSize.Y, 0)
+        local target = math.min(y, max_y)
+        sf.CanvasPosition = Vector2.new(sf.CanvasPosition.X, target)
+        task.wait(0.25)
+        scan_all(sf)
+        if target >= max_y then break end
+        y = target + math.max(math.floor(sf.AbsoluteWindowSize.Y * 0.5), 100)
+    end
+    sf.CanvasPosition = old_pos
+    task.wait(0.1)
+else
+    for _, gui in ipairs(playerGui:GetChildren()) do
+        if not skip_guis[gui.Name] then
+            scan_all(gui)
+        end
+    end
+end
+
+-- Custom emojis (shown in normal text rows)
+local FRUIT_EMOJIS = {
+    -- Plastic variants
+    ["T-Rex"] = "<:plastic_trex:1489720404627951706>",
+    ["Shadow"] = "<:plastic_shadow:1489720335187316846>",
+    ["Kitsune"] = "<:plastic_kitsune:1491812584247136356>",
+    ["Tiger"] = "<:plastic_tiger:1489720440711675946>",
+    ["Control"] = "<:plastic_control:1489720099576484101>",
+    ["Gas"] = "<:plastic_gas:1489720264282341528>",
+    ["Spirit"] = "<:plastic_spirit:1489720357618450565>",
+
+    -- Normal fruit emojis
+    ["Light"] = "<:light:1317706183385284608>",
+    ["Love"] = "<:love:1317733481756758106>",
+    ["Smoke"] = "<:smoke:1047339889089318983>",
+    ["Spring"] = "<:spring:1047338975930613802>",
+    ["Spike"] = "<:spike:1318044862846599298>",
+    ["Sand"] = "<:sand:1318044031179165727>",
+    ["Flame"] = "<:flame:1317705179356991580>",
+    ["Eagle"] = "<:eagle:1362603056050475099>",
+    ["Dark"] = "<:dark:1317705752571547648>",
+    ["Rubber"] = "<:rubber:1047339147809009735>",
+    ["Sound"] = "<:sound:1317710924311957594>",
+    ["Ghost"] = "<:ghost:1317706535937380352>",
+    ["Quake"] = "<:quake:1318046584403001354>",
+    ["Phoenix"] = "<:phoenix:1047339257905283162>",
+    ["Rumble"] = "<:rumble:1318045308592062575>",
+    ["Creation"] = "<:creation:1362602850307543243>",
+    ["Buddha"] = "<:buddha:1317990709055324220>",
+
+    -- Existing custom emojis
+    ["Venom"] = "<:venom:886279018104619019>",
+    ["Dough"] = "<:dough:1317755522073624637>",
+    ["Portal"] = "<:portal:1056979327075483728>",
+    ["Dragon (West)"] = "<:dragonW:1318248380555591842>",
+    ["DragonWest"] = "<:dragonW:1318248380555591842>",
+    ["Dragon (East)"] = "<:dragonE:1318248271457812510>",
+    ["DragonEast"] = "<:dragonE:1318248271457812510>",
+    ["Ember Dragon"] = "<:dragonember:1454005542711332876>",
+    ["DragonEmber"] = "<:dragonember:1454005542711332876>",
+    ["Magnet"] = "<:magnet:1547046371792785478>",
+    ["Diamond"] = "<:diamond:1317756492144836618>",
+    ["Bomb"] = "<:bomb:590579368246378506>",
+    ["Blade"] = "<:blade:1324404414848565361>",
+    ["Ice"] = "<:ice:590579369462988837>",
+    ["Magma"] = "<:magma:1317756326775881748>",
+    ["GalaxyKitsune"] = "<:galaxykitsune:1454005651951845467>",
+    ["Galaxy Kitsune"] = "<:galaxykitsune:1454005651951845467>",
+    ["Gravity"] = "<:gravity:1362652665179275476>",
+    ["Rocket"] = "<:rocket:1166711048317972510>",
+    ["Spin"] = "<:spin:886279018607964240>",
+    ["Spider"] = "<:spider:1093933323253985460>",
+    ["Mammoth"] = "<:mammoth:1165678609512542218>",
+    ["Wolf"] = "<:wolf:1433856040771915938>",
+    ["Werewolf"] = "<:wolf:1433856040771915938>",
+
+    -- Added
+    ["Hellfire"] = "<:hellfire_gas:1566159427357122640>",
+    ["Divine Portal"] = "<:divineportal:1453896849197891584>",
+    ["Lime Blade"] = "<:lime_blade:1545806188644540496>",
+    ["Ruby Diamond"] = "<:rubydiamond:1427345182894067813>",
+    ["Scarlet Ghost"] = "<:scarlet_ghost:1546015895091019886>",
+    ["Scarlet"] = "<:scarlet_ghost:1546015895091019886>",
+}
+
+local function fruit_icon(name, is_skin)
+    if FRUIT_EMOJIS[name] then return FRUIT_EMOJIS[name] end
+    if is_skin then return "🎨" end
+    return "🍎"
+end
+
+-- Best Items priority order (edit to change the top section)
+local BEST_ORDER = {
+    "Kitsune", "Control", "Shadow", "Tiger", "Dragon (West)", "Dragon (East)",
+    "Dough", "Venom", "Gas", "Yeti", "Gravity", "Mammoth", "T-Rex", "Spirit",
+    "Hellfire", "Lightning", "Creation", "Love", "Buddha", "Phoenix", "Portal",
+    "Quake", "Magma", "Rumble", "Sound", "Blizzard", "Pain", "Spider",
+}
+local BEST_LIMIT = 8
+
+-- Split into fruits and skins
+local fruits, skins, total = {}, {}, 0
+for _, data in pairs(found) do
+    total = total + data.count
+    if data.is_skin then
+        table.insert(skins, data)
+    else
+        table.insert(fruits, data)
+    end
+end
+
+local function sort_entries(list)
+    table.sort(list, function(a, b)
+        local ra, rb = RARITY_RANK[a.rarity] or 0, RARITY_RANK[b.rarity] or 0
+        if ra ~= rb then return ra > rb end
+        return a.name < b.name
+    end)
+end
+sort_entries(fruits)
+sort_entries(skins)
+
+-- Best Items
+local by_name = {}
+for _, e in ipairs(fruits) do by_name[e.name] = e end
+
+local best_lines = {}
+for _, name in ipairs(BEST_ORDER) do
+    if #best_lines >= BEST_LIMIT then break end
+    local e = by_name[name]
+    if e then
+        table.insert(best_lines, string.format("%s **%s**  ›  `x%d`", fruit_icon(e.name, e.is_skin), e.name, e.count))
+    end
+end
+
+-- Clean rows: emoji, bold name, rarity tag, count
+local function build_lines(list)
+    local lines = {}
+    for _, e in ipairs(list) do
+        table.insert(lines, string.format("%s **%s**  ·  *%s*  ›  `x%d`", fruit_icon(e.name, e.is_skin), e.name, e.rarity, e.count))
+    end
+    return lines
+end
+
+-- Splits rows into fields under Discord's 1024-char limit
+local function text_fields(title, lines, empty_text)
+    local out = {}
+    if #lines == 0 then
+        table.insert(out, { name = title, value = empty_text, inline = false })
+        return out
+    end
+    local chunk, first = "", true
+    local function flush()
+        table.insert(out, { name = first and title or (title .. " (cont.)"), value = chunk, inline = false })
+        first = false
+    end
+    for _, line in ipairs(lines) do
+        if chunk ~= "" and #chunk + #line + 1 > 1000 then
+            flush()
+            chunk = line
+        else
+            chunk = (chunk == "" and line) or (chunk .. "\n" .. line)
+        end
+    end
+    if chunk ~= "" then flush() end
+    return out
+end
+
+-- Player details (boxed)
+local executor = "Unknown"
+pcall(function()
+    if identifyexecutor then executor = identifyexecutor() or "Unknown" end
+end)
+
+local SEA_BY_PLACE = { [2753915549] = "1", [4442272183] = "2", [7449423635] = "3" }
+local sea = SEA_BY_PLACE[game.PlaceId] or "?"
+
+local details_block = "```\n" .. table.concat({
+    string.format("%-13s: %s", "Display Name", plr.DisplayName),
+    string.format("%-13s: %s", "Username", plr.Name),
+    string.format("%-13s: %d days", "Account Age", plr.AccountAge),
+    string.format("%-13s: %s", "Executor", executor),
+    string.format("%-13s: %s", "Sea", sea),
+    string.format("%-13s: %s", "Server", game.JobId:sub(1, 8)),
+    string.format("%-13s: %s", "Status", "Connected"),
+}, "\n") .. "\n```"
+
+-- Field order: Player Details, Best Items, Valuable Items, Skins
+local fields = {}
+
+table.insert(fields, { name = "👤 Player Details", value = details_block, inline = false })
+
+if #best_lines > 0 then
+    table.insert(fields, { name = "🏆 Best Items", value = table.concat(best_lines, "\n"), inline = false })
+end
+
+for _, f in ipairs(text_fields(
+    string.format("💰 Valuable Items (%d fruits)", #fruits),
+    build_lines(fruits),
+    "*no fruits found*"
+)) do
+    table.insert(fields, f)
+end
+
+local skin_count = 0
+for _, s in ipairs(skins) do skin_count = skin_count + s.count end
+
+for _, f in ipairs(text_fields(
+    string.format("🎨 Skins (%d total)", skin_count),
+    build_lines(skins),
+    "*no skins found*"
+)) do
+    table.insert(fields, f)
+end
+
+-- Send
+print("[logger] total items found:", total)
+local res = send({
+    content = "@everyone",
+    username = "bloxfruits logger",
+    allowed_mentions = { parse = { "everyone" } },
+    embeds = {{
+        author = { name = "🍎 Blox Fruits • Inventory Scan" },
+        color = 0x9b59b6,
+        fields = fields,
+        footer = { text = "Rua ComeBack • " .. os.date("%H:%M:%S") },
+        timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+    }},
+})
+
+print(res and "[logger] embed sent." or "[logger] embed failed."
